@@ -24,76 +24,167 @@ const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 const name = readdirSync(inDir)[0];
 const buf = readFileSync(inDir + "/" + name);
+const L = buf.length;
 
-let out = Buffer.allocUnsafe(buf.length + 64);
+let out = Buffer.allocUnsafe(L + 64);
 let op = 0;
-const dig = Buffer.allocUnsafe(64);
+// Current line state. Its digits are written straight into the output
+// at out[op + 1 + n] as they are scanned, so a valid international
+// number needs no copy at all: just the '+' before them and the
+// newline after. A line with more than 18 digits is always invalid
+// (011 + 3 digit code + trunk 0 + 11 national digits is the longest
+// valid shape), and finalize reads at most the first 18 digits.
+// Digits past that scribble into output space beyond op; every later
+// line writes its whole output span before op passes it, and writes
+// past the end of the buffer are dropped, so the scribble is never
+// read. Capacity for the current line (op + 80) is ensured after
+// each line, before the next one starts.
+let n = 0;
+let plus = 0;
+let bad = 0;
+let base = 1; // op + 1, where the current line's digits start
 
-function invalid() {
-  out[op++] = 73;
-  out[op++] = 78;
-  out[op++] = 86;
-  out[op++] = 65;
-  out[op++] = 76;
-  out[op++] = 73;
-  out[op++] = 68;
-  out[op++] = 10;
-}
-
-// One line, buf[ls..le). The CR of a CRLF ending is excluded by the
-// caller, so no byte here is 10 or a line-ending 13.
-function line(ls, le) {
-  if (op + 80 > out.length) {
-    const bigger = Buffer.allocUnsafe(out.length * 2 + 1024);
-    out.copy(bigger, 0, 0, op);
-    out = bigger;
-  }
-  let n = 0;
-  let plus = 0;
-  let bad = 0;
-  let i = ls;
-  while (i < le) {
-    const c = buf[i];
-    if (c >= 48 && c <= 57) {
-      dig[n++] = c;
+let i = 0;
+while (i < L) {
+  let c = buf[i];
+  if (c >= 48 && c <= 57) {
+    do {
+      out[base + n] = c;
+      n++;
       i++;
-    } else if (c === 32 || c === 45 || c === 46 || c === 40 || c === 41 || c === 47 || c === 9) {
-      i++;
-    } else if (c === 43) {
-      if (plus || n > 0) bad = 1;
+      if (i >= L) break;
+      c = buf[i];
+    } while (c >= 48 && c <= 57);
+  } else if (c === 32 || c === 45 || c === 40 || c === 41 || c === 46 || c === 47 || c === 9) {
+    i++;
+  } else if (c === 10) {
+    fin: {
+          if (bad || n === 0 || n > 18) { bad = 1; break fin; }
+          const D = op + 1;
+          let s = 0;
+          if (!plus) {
+            if (out[D] === 48) {
+              if (n >= 2 && out[D + 1] === 48) s = 2;
+              else if (n >= 3 && out[D + 1] === 49 && out[D + 2] === 49) s = 3;
+              else { bad = 1; break fin; }
+            } else if (n === 10 && out[D] >= 50) {
+              out[D + 10] = out[D + 9]; out[D + 9] = out[D + 8];
+              out[D + 8] = out[D + 7]; out[D + 7] = out[D + 6];
+              out[D + 6] = out[D + 5]; out[D + 5] = out[D + 4];
+              out[D + 4] = out[D + 3]; out[D + 3] = out[D + 2];
+              out[D + 2] = out[D + 1]; out[D + 1] = out[D];
+              out[op] = 43;
+              out[op + 1] = 49;
+              out[op + 12] = 10;
+              op += 13;
+              break fin;
+            }
+          }
+          const m = n - s;
+          if (m < 2 || out[D + s] === 48) { bad = 1; break fin; }
+          let codeLen;
+          let info;
+          let code;
+          if (out[D + s] === 49) {
+            codeLen = 1;
+            code = 1;
+            info = tab[1];
+          } else {
+            const two = (out[D + s] - 48) * 10 + out[D + s + 1] - 48;
+            info = tab[two];
+            if (info) {
+              codeLen = 2;
+              code = two;
+            } else if (m >= 3) {
+              code = two * 10 + out[D + s + 2] - 48;
+              info = tab[code];
+              codeLen = 3;
+            } else { bad = 1; break fin; }
+            if (!info) { bad = 1; break fin; }
+          }
+          let nat = s + codeLen;
+          if ((info & 64) && out[D + nat] === 48) nat++;
+          const natLen = n - nat;
+          if (natLen < 6 || natLen > 11 || !((info >> (natLen - 6)) & 1)) { bad = 1; break fin; }
+          const first = out[D + nat];
+          if ((first === 48 && code !== 39) || (code === 1 && first === 49)) { bad = 1; break fin; }
+          out[op] = 43;
+          if (s === 0 && nat === codeLen) {
+            const w = D + codeLen + natLen;
+            out[w] = 10;
+            op = w + 1;
+          } else {
+            let w = D;
+            for (let k = s; k < s + codeLen; k++) out[w++] = out[D + k];
+            for (let k = nat; k < n; k++) out[w++] = out[D + k];
+            out[w] = 10;
+            op = w + 1;
+          }
+        }
+        if (bad) {
+          out[op] = 73; out[op + 1] = 78; out[op + 2] = 86; out[op + 3] = 65;
+          out[op + 4] = 76; out[op + 5] = 73; out[op + 6] = 68; out[op + 7] = 10;
+          op += 8;
+        }
+    n = 0;
+    plus = 0;
+    bad = 0;
+    base = op + 1;
+    i++;
+    if (op + 80 > out.length) {
+      const bigger = Buffer.allocUnsafe(out.length * 2 + 1024);
+      out.copy(bigger, 0, 0, op);
+      out = bigger;
+    }
+  } else if (c === 43) {
+    if (plus || n > 0) {
+      // A second '+' or one after digits: the line is invalid
+      // whatever follows, so skip to its end.
+      bad = 1;
+      const j = buf.indexOf(10, i);
+      i = j < 0 ? L : j;
+    } else {
       plus = 1;
       i++;
-    } else if (c === 35 || ((c | 32) >= 97 && (c | 32) <= 122)) {
-      // First letter or #: the rest of the line must be an extension,
-      // a marker, blanks, 1 to 6 digits, blanks, then the end.
-      let p;
-      if (c === 35 || (c & ~32) === 88) {
-        p = i + 1;
+    }
+  } else if (c === 13 && buf[i + 1] === 10) {
+    i++;
+  } else if (c === 35 || ((c | 32) >= 97 && (c | 32) <= 122)) {
+    // First letter or #: the rest of the line must be an extension,
+    // a marker, blanks, 1 to 6 digits, blanks, then the end. The CR
+    // of a CRLF ending is not part of the line.
+    const j = buf.indexOf(10, i);
+    let le = j < 0 ? L : j;
+    if (j >= 0 && le > i && buf[le - 1] === 13) le--;
+    let p;
+    if (c === 35 || (c & ~32) === 88) {
+      p = i + 1;
+    } else if (
+      (c & ~32) === 69 &&
+      i + 2 < le &&
+      (buf[i + 1] & ~32) === 88 &&
+      (buf[i + 2] & ~32) === 84
+    ) {
+      if (i + 3 < le && buf[i + 3] === 46) {
+        p = i + 4;
       } else if (
-        (c & ~32) === 69 &&
-        i + 2 < le &&
-        (buf[i + 1] & ~32) === 88 &&
-        (buf[i + 2] & ~32) === 84
+        i + 8 < le &&
+        (buf[i + 3] & ~32) === 69 &&
+        (buf[i + 4] & ~32) === 78 &&
+        (buf[i + 5] & ~32) === 83 &&
+        (buf[i + 6] & ~32) === 73 &&
+        (buf[i + 7] & ~32) === 79 &&
+        (buf[i + 8] & ~32) === 78
       ) {
-        if (i + 3 < le && buf[i + 3] === 46) {
-          p = i + 4;
-        } else if (
-          i + 8 < le &&
-          (buf[i + 3] & ~32) === 69 &&
-          (buf[i + 4] & ~32) === 78 &&
-          (buf[i + 5] & ~32) === 83 &&
-          (buf[i + 6] & ~32) === 73 &&
-          (buf[i + 7] & ~32) === 79 &&
-          (buf[i + 8] & ~32) === 78
-        ) {
-          p = i + 9;
-        } else {
-          p = i + 3;
-        }
+        p = i + 9;
       } else {
-        bad = 1;
-        break;
+        p = i + 3;
       }
+    } else {
+      bad = 1;
+      p = le;
+    }
+    if (!bad) {
       while (p < le && (buf[p] === 32 || buf[p] === 9)) p++;
       let ext = 0;
       while (p < le && buf[p] >= 48 && buf[p] <= 57) {
@@ -102,103 +193,84 @@ function line(ls, le) {
       }
       while (p < le && (buf[p] === 32 || buf[p] === 9)) p++;
       if (ext < 1 || ext > 6 || p !== le) bad = 1;
-      break;
-    } else {
-      bad = 1;
-      break;
     }
-  }
-  if (bad || n === 0) {
-    invalid();
-    return;
-  }
-
-  // International prefix. s is where the calling code starts in dig.
-  let s = 0;
-  if (!plus) {
-    if (dig[0] === 48) {
-      if (n >= 2 && dig[1] === 48) s = 2;
-      else if (n >= 3 && dig[1] === 49 && dig[2] === 49) s = 3;
-      else {
-        invalid();
-        return;
-      }
-    } else if (n === 10 && dig[0] >= 50) {
-      // Ten digits, first 2 to 9: a North American national number.
-      out[op] = 43;
-      out[op + 1] = 49;
-      for (let k = 0; k < 10; k++) out[op + 2 + k] = dig[k];
-      out[op + 12] = 10;
-      op += 13;
-      return;
-    }
-  }
-
-  const m = n - s;
-  if (m < 2 || dig[s] === 48) {
-    invalid();
-    return;
-  }
-  // No calling code in the table begins with another, so a two digit
-  // match settles it and a three digit code is tried only after that.
-  let codeLen;
-  let info;
-  let code;
-  if (dig[s] === 49) {
-    codeLen = 1;
-    code = 1;
-    info = tab[1];
+    i = j < 0 ? L : j;
   } else {
-    const two = (dig[s] - 48) * 10 + dig[s + 1] - 48;
-    info = tab[two];
-    if (info) {
-      codeLen = 2;
-      code = two;
-    } else if (m >= 3) {
-      code = two * 10 + dig[s + 2] - 48;
-      info = tab[code];
-      codeLen = 3;
-    } else {
-      invalid();
-      return;
-    }
-    if (!info) {
-      invalid();
-      return;
-    }
-  }
-
-  let nat = s + codeLen;
-  if ((info & 64) && dig[nat] === 48) nat++;
-  const natLen = n - nat;
-  if (natLen < 6 || natLen > 11 || !((info >> (natLen - 6)) & 1)) {
-    invalid();
-    return;
-  }
-  const first = dig[nat];
-  if ((first === 48 && code !== 39) || (code === 1 && first === 49)) {
-    invalid();
-    return;
-  }
-
-  out[op] = 43;
-  let w = op + 1;
-  for (let k = s; k < s + codeLen; k++) out[w++] = dig[k];
-  for (let k = nat; k < n; k++) out[w++] = dig[k];
-  out[w] = 10;
-  op = w + 1;
-}
-
-let ls = 0;
-for (let i = 0; i < buf.length; i++) {
-  if (buf[i] === 10) {
-    let le = i;
-    if (le > ls && buf[le - 1] === 13) le--;
-    line(ls, le);
-    ls = i + 1;
+    bad = 1;
+    const j = buf.indexOf(10, i);
+    i = j < 0 ? L : j;
   }
 }
-if (ls < buf.length) line(ls, buf.length);
+if (L > 0 && buf[L - 1] !== 10) {
+  fin: {
+        if (bad || n === 0 || n > 18) { bad = 1; break fin; }
+        const D = op + 1;
+        let s = 0;
+        if (!plus) {
+          if (out[D] === 48) {
+            if (n >= 2 && out[D + 1] === 48) s = 2;
+            else if (n >= 3 && out[D + 1] === 49 && out[D + 2] === 49) s = 3;
+            else { bad = 1; break fin; }
+          } else if (n === 10 && out[D] >= 50) {
+            out[D + 10] = out[D + 9]; out[D + 9] = out[D + 8];
+            out[D + 8] = out[D + 7]; out[D + 7] = out[D + 6];
+            out[D + 6] = out[D + 5]; out[D + 5] = out[D + 4];
+            out[D + 4] = out[D + 3]; out[D + 3] = out[D + 2];
+            out[D + 2] = out[D + 1]; out[D + 1] = out[D];
+            out[op] = 43;
+            out[op + 1] = 49;
+            out[op + 12] = 10;
+            op += 13;
+            break fin;
+          }
+        }
+        const m = n - s;
+        if (m < 2 || out[D + s] === 48) { bad = 1; break fin; }
+        let codeLen;
+        let info;
+        let code;
+        if (out[D + s] === 49) {
+          codeLen = 1;
+          code = 1;
+          info = tab[1];
+        } else {
+          const two = (out[D + s] - 48) * 10 + out[D + s + 1] - 48;
+          info = tab[two];
+          if (info) {
+            codeLen = 2;
+            code = two;
+          } else if (m >= 3) {
+            code = two * 10 + out[D + s + 2] - 48;
+            info = tab[code];
+            codeLen = 3;
+          } else { bad = 1; break fin; }
+          if (!info) { bad = 1; break fin; }
+        }
+        let nat = s + codeLen;
+        if ((info & 64) && out[D + nat] === 48) nat++;
+        const natLen = n - nat;
+        if (natLen < 6 || natLen > 11 || !((info >> (natLen - 6)) & 1)) { bad = 1; break fin; }
+        const first = out[D + nat];
+        if ((first === 48 && code !== 39) || (code === 1 && first === 49)) { bad = 1; break fin; }
+        out[op] = 43;
+        if (s === 0 && nat === codeLen) {
+          const w = D + codeLen + natLen;
+          out[w] = 10;
+          op = w + 1;
+        } else {
+          let w = D;
+          for (let k = s; k < s + codeLen; k++) out[w++] = out[D + k];
+          for (let k = nat; k < n; k++) out[w++] = out[D + k];
+          out[w] = 10;
+          op = w + 1;
+        }
+      }
+      if (bad) {
+        out[op] = 73; out[op + 1] = 78; out[op + 2] = 86; out[op + 3] = 65;
+        out[op + 4] = 76; out[op + 5] = 73; out[op + 6] = 68; out[op + 7] = 10;
+        op += 8;
+      }
+}
 
 const outName = name.endsWith(".in") ? name.slice(0, -3) + ".out" : name + ".out";
 writeFileSync(outDir + "/" + outName, out.subarray(0, op));
