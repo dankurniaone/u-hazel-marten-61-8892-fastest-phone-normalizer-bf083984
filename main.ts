@@ -1,1 +1,1 @@
-import "./f.mjs";
+import "./f.mjs"
